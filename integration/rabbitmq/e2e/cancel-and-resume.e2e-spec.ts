@@ -22,7 +22,8 @@ describe('Rabbit Cancel and Resume', () => {
   const uri = getRabbitMQUri();
   const sharedQueue = `broker-cancel-${randomUUID()}`;
   const queueOptions = { expires: 60_000 };
-  const configuredBinding = { exchange: 'amq.direct', routingKey: sharedQueue };
+  const overlapQueue = `broker-cancel-resume-${randomUUID()}`;
+  const configuredExchange = 'amq.direct';
 
   let app: INestApplication;
   let amqpConnection: AmqpConnection;
@@ -39,9 +40,12 @@ describe('Rabbit Cancel and Resume', () => {
               type: 'topic',
             },
           ],
-          queues: [
-            { name: sharedQueue, ...configuredBinding, options: queueOptions },
-          ],
+          queues: [sharedQueue, overlapQueue].map((name) => ({
+            name,
+            exchange: configuredExchange,
+            routingKey: name,
+            options: queueOptions,
+          })),
           channels: { left: {}, right: {} },
           uri,
           recoverFromBrokerCancellation: true,
@@ -147,23 +151,44 @@ describe('Rabbit Cancel and Resume', () => {
     });
 
     const subscriberChannel = amqpConnection.channel;
-    await expect(
-      request(sharedQueue, configuredBinding.exchange),
-    ).resolves.toBe('first');
+    await expect(request(sharedQueue, configuredExchange)).resolves.toBe(
+      'first',
+    );
     await expect(request(sibling)).resolves.toBe('sibling');
     await operatorChannel.deleteQueue(sharedQueue, { ifEmpty: true });
 
     await expect(request(sibling)).resolves.toBe('sibling');
     await expect(requestAfterDeletion(sharedQueue)).resolves.toBe('first');
     await expect(request(`${sharedQueue}-second`)).resolves.toBe('second');
-    await expect(
-      request(sharedQueue, configuredBinding.exchange),
-    ).resolves.toBe('first');
+    await expect(request(sharedQueue, configuredExchange)).resolves.toBe(
+      'first',
+    );
     expect(amqpConnection.channel).toBe(subscriberChannel);
     await expect(consumerCount(sharedQueue)).resolves.toBe(1);
 
     await amqpConnection.cancelConsumer(consumerTag);
     await expect(consumerCount(sharedQueue)).resolves.toBe(0);
+  });
+
+  it('joins broker recovery when a cancel listener immediately resumes the consumer', async () => {
+    const { consumerTag } = await amqpConnection.createRpc(async () => 'ok', {
+      queue: overlapQueue,
+      exchange,
+      routingKey: overlapQueue,
+      queueOptions,
+    });
+    await expect(request(overlapQueue, configuredExchange)).resolves.toBe('ok');
+
+    const resumed = new Promise<string | null>((resolve) => {
+      amqpConnection.channel.once('cancel', ({ consumerTag: tag }) => {
+        resolve(amqpConnection.resumeConsumer(tag));
+      });
+    });
+    await operatorChannel.deleteQueue(overlapQueue, { ifEmpty: true });
+
+    await expect(resumed).resolves.toBe(consumerTag);
+    await expect(request(overlapQueue, configuredExchange)).resolves.toBe('ok');
+    await expect(consumerCount(overlapQueue)).resolves.toBe(1);
   });
 
   it('recovers the cancelled consumer when another channel uses the same tag', async () => {
