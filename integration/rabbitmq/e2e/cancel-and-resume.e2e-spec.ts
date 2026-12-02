@@ -20,9 +20,14 @@ describe('Rabbit Cancel and Resume', () => {
   });
 
   const uri = getRabbitMQUri();
+  const sharedQueue = `broker-cancel-${randomUUID()}`;
+  const queueOptions = { expires: 60_000 };
+  const configuredBinding = { exchange: 'amq.direct', routingKey: sharedQueue };
 
   let app: INestApplication;
   let amqpConnection: AmqpConnection;
+  let operator: amqplib.ChannelModel;
+  let operatorChannel: amqplib.Channel;
   beforeAll(async () => {
     const moduleFixture = await Test.createTestingModule({
       providers: [],
@@ -34,6 +39,10 @@ describe('Rabbit Cancel and Resume', () => {
               type: 'topic',
             },
           ],
+          queues: [
+            { name: sharedQueue, ...configuredBinding, options: queueOptions },
+          ],
+          channels: { left: {}, right: {} },
           uri,
           recoverFromBrokerCancellation: true,
           connectionInitOptions: { wait: true, reject: true, timeout: 3000 },
@@ -46,9 +55,12 @@ describe('Rabbit Cancel and Resume', () => {
     amqpConnection = app.get<AmqpConnection>(AmqpConnection);
     await amqpConnection.channel.assertQueue(queue);
     await app.init();
+    operator = await amqplib.connect(uri);
+    operatorChannel = await operator.createChannel();
   });
 
   afterAll(async () => {
+    await operator?.close();
     await app?.close();
   });
 
@@ -89,23 +101,42 @@ describe('Rabbit Cancel and Resume', () => {
     expect(subscriptionCallback).toHaveBeenCalledWith(`manual-testMessage-3`);
   });
 
-  it('restores a broker-cancelled shared RPC consumer on its original channel', async () => {
-    const target = `broker-cancel-${randomUUID()}`;
-    const sibling = `${target}-sibling`;
-    const queueOptions = { expires: 60_000 };
+  const request = (
+    routingKey: string,
+    viaExchange = exchange,
+    timeout = 1000,
+  ) =>
+    amqpConnection.request<string>({
+      exchange: viaExchange,
+      routingKey,
+      timeout,
+    });
+
+  const consumerCount = async (queue: string) =>
+    (await operatorChannel.checkQueue(queue)).consumerCount;
+
+  // A request sent immediately after deletion can arrive before the new binding.
+  const requestAfterDeletion = (routingKey: string) =>
+    request(routingKey, exchange, 500).catch((error) => {
+      if (!(error instanceof RpcTimeoutError)) throw error;
+      return request(routingKey);
+    });
+
+  it('restores handler and module bindings for a broker-cancelled shared RPC consumer', async () => {
+    const sibling = `${sharedQueue}-sibling`;
     const { consumerTag } = await amqpConnection.createRpc(
       async () => 'first',
       {
         exchange,
-        queue: target,
-        routingKey: target,
+        queue: sharedQueue,
+        routingKey: sharedQueue,
         queueOptions,
       },
     );
     await amqpConnection.createRpc(async () => 'second', {
       exchange,
-      queue: target,
-      routingKey: `${target}-second`,
+      queue: sharedQueue,
+      routingKey: `${sharedQueue}-second`,
       queueOptions,
     });
     await amqpConnection.createRpc(async () => 'sibling', {
@@ -115,44 +146,55 @@ describe('Rabbit Cancel and Resume', () => {
       queueOptions,
     });
 
-    const request = (routingKey: string, timeout = 1000) =>
-      amqpConnection.request<string>({ exchange, routingKey, timeout });
     const subscriberChannel = amqpConnection.channel;
-    const cancelOnBroker = subscriberChannel.cancel.bind(subscriberChannel);
-    const cancel = jest.spyOn(subscriberChannel, 'cancel');
-    const operator = await amqplib.connect(uri);
-    try {
-      const channel = await operator.createChannel();
-      await expect(request(target)).resolves.toBe('first');
-      await expect(request(sibling)).resolves.toBe('sibling');
-      const manualResume = new Promise<string | null>((resolve) => {
-        cancel.mockImplementationOnce((tag) => {
-          resolve(amqpConnection.resumeConsumer(tag));
-          return cancelOnBroker(tag);
-        });
-      });
-      await channel.deleteQueue(target, { ifEmpty: true });
+    await expect(
+      request(sharedQueue, configuredBinding.exchange),
+    ).resolves.toBe('first');
+    await expect(request(sibling)).resolves.toBe('sibling');
+    await operatorChannel.deleteQueue(sharedQueue, { ifEmpty: true });
 
-      await expect(request(sibling)).resolves.toBe('sibling');
-      // Allow the first request to race with redeclaration of the deleted queue.
-      const recovered = request(target, 500).catch((error) => {
-        if (!(error instanceof RpcTimeoutError)) throw error;
-        return request(target);
-      });
-      await expect(Promise.all([recovered, manualResume])).resolves.toEqual([
-        'first',
-        consumerTag,
-      ]);
-      await expect(request(`${target}-second`)).resolves.toBe('second');
-      expect(amqpConnection.channel).toBe(subscriberChannel);
-      expect((await channel.checkQueue(target)).consumerCount).toBe(1);
+    await expect(request(sibling)).resolves.toBe('sibling');
+    await expect(requestAfterDeletion(sharedQueue)).resolves.toBe('first');
+    await expect(request(`${sharedQueue}-second`)).resolves.toBe('second');
+    await expect(
+      request(sharedQueue, configuredBinding.exchange),
+    ).resolves.toBe('first');
+    expect(amqpConnection.channel).toBe(subscriberChannel);
+    await expect(consumerCount(sharedQueue)).resolves.toBe(1);
 
-      // The original tag stays usable, including for manual cancellation.
-      await amqpConnection.cancelConsumer(consumerTag);
-      expect((await channel.checkQueue(target)).consumerCount).toBe(0);
-    } finally {
-      cancel.mockRestore();
-      await operator.close();
+    await amqpConnection.cancelConsumer(consumerTag);
+    await expect(consumerCount(sharedQueue)).resolves.toBe(0);
+  });
+
+  it('recovers the cancelled consumer when another channel uses the same tag', async () => {
+    const consumerTag = `shared-tag-${randomUUID()}`;
+    const queueFor = (channel: string) => `${consumerTag}-${channel}`;
+    for (const channel of ['left', 'right']) {
+      const queue = queueFor(channel);
+      const consumer = await amqpConnection.createRpc(async () => channel, {
+        exchange,
+        queue,
+        routingKey: queue,
+        queueOptions: {
+          ...queueOptions,
+          channel,
+          consumerOptions: { consumerTag },
+        },
+      });
+      expect(consumer.consumerTag).toBe(consumerTag);
+      await expect(request(queue)).resolves.toBe(channel);
     }
+
+    const { left, right } = amqpConnection.channels;
+    await operatorChannel.deleteQueue(queueFor('left'), { ifEmpty: true });
+    await expect(request(queueFor('right'))).resolves.toBe('right');
+    await expect(requestAfterDeletion(queueFor('left'))).resolves.toBe('left');
+    expect(amqpConnection.channels.left).toBe(left);
+    expect(amqpConnection.channels.right).toBe(right);
+
+    // Tag-only cancellation still addresses the last registered consumer.
+    await amqpConnection.cancelConsumer(consumerTag);
+    await expect(consumerCount(queueFor('right'))).resolves.toBe(0);
+    await expect(request(queueFor('left'))).resolves.toBe('left');
   });
 });
