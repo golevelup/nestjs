@@ -628,19 +628,22 @@ export class AmqpConnection {
       !this.closing &&
       !this.manualConsumerOperations.has(registration) &&
       this._consumers.get(registration.consumerTag)?.includes(registration);
+    const scheduleRecovery = () => {
+      if (!canRecover() || this.recoveringConsumers.has(registration)) return;
+      // Other cancel listeners may resume this tag before amqplib returns.
+      const attempt = Promise.resolve()
+        .then(recover)
+        .finally(() => this.recoveringConsumers.delete(registration));
+      this.recoveringConsumers.set(registration, attempt);
+    };
     const callback: Consumer = (msg) => {
       if (msg !== null) return processMessage(msg);
-      // amqplib removes the tag after the callback returns. The registration
-      // can also still be settling when consume-ok and cancel arrive together.
-      setImmediate(() => {
-        if (!canRecover() || this.recoveringConsumers.has(registration)) {
-          return;
-        }
-        const attempt = Promise.resolve()
-          .then(recover)
-          .finally(() => this.recoveringConsumers.delete(registration));
-        this.recoveringConsumers.set(registration, attempt);
-      });
+      if (registration) {
+        scheduleRecovery();
+      } else {
+        // consume-ok and cancel can arrive before registration has settled.
+        setImmediate(scheduleRecovery);
+      }
     };
 
     const recover = async () => {
