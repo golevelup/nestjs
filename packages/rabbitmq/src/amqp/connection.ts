@@ -119,6 +119,7 @@ const defaultConfig = {
     skipDisconnectFailedLogging: false,
   },
   connectionManagerOptions: {},
+  recoverFromBrokerCancellation: false,
   registerHandlers: true,
   enableDirectReplyTo: true,
   channels: {},
@@ -147,6 +148,14 @@ export class AmqpConnection {
 
   private _consumers: Record<ConsumerTag, ConsumerHandler<unknown, unknown>> =
     {};
+
+  private readonly manualConsumerOperations =
+    new WeakSet<BaseConsumerHandler>();
+  private readonly recoveringConsumers = new WeakMap<
+    BaseConsumerHandler,
+    Promise<ConsumerTag | null>
+  >();
+  private closing = false;
 
   private _rpcHandlersByQueue = new Map<
     string,
@@ -608,17 +617,93 @@ export class AmqpConnection {
     };
   }
 
+  private async consumeWithRecovery(
+    channel: ConfirmChannel,
+    msgOptions: MessageHandlerOptions,
+    consumer: Consumer,
+    setupQueue = () => this.setupQueue(msgOptions, channel),
+  ): Promise<ConsumerTag> {
+    let queue = await setupQueue();
+    const options = msgOptions.queueOptions?.consumerOptions;
+    const processMessage = this.wrapConsumer(consumer);
+    if (
+      !this.config.recoverFromBrokerCancellation ||
+      msgOptions.createQueueIfNotExists === false
+    ) {
+      return (await channel.consume(queue, processMessage, options))
+        .consumerTag;
+    }
+
+    let consumerTag: ConsumerTag;
+    const callback: Consumer = (msg) => {
+      if (msg !== null) return processMessage(msg);
+      // amqplib removes the tag after the callback returns. The registration
+      // can also still be settling when consume-ok and cancel arrive together.
+      setImmediate(() => {
+        const registration = this.getConsumer(consumerTag);
+        if (
+          this.closing ||
+          registration?.channel !== channel ||
+          this.manualConsumerOperations.has(registration) ||
+          this.recoveringConsumers.has(registration)
+        ) {
+          return;
+        }
+        const attempt = Promise.resolve()
+          .then(() => recover(registration))
+          .finally(() => this.recoveringConsumers.delete(registration));
+        this.recoveringConsumers.set(registration, attempt);
+      });
+    };
+
+    const recover = async (registration: BaseConsumerHandler) => {
+      const canRecover = () =>
+        !this.closing &&
+        !this.manualConsumerOperations.has(registration) &&
+        this.getConsumer(consumerTag) === registration;
+      if (!canRecover()) return null;
+
+      try {
+        this.logger.warn(
+          `RabbitMQ cancelled consumer "${consumerTag}" on queue "${queue}". Restoring the subscription.`,
+        );
+        // Complete the cancellation before reusing the tag, so callers can
+        // still pause this subscription with the tag returned at registration.
+        await channel.cancel(consumerTag);
+        if (!canRecover()) return null;
+        queue = await setupQueue();
+        if (!canRecover()) return null;
+        await channel.consume(queue, callback, { ...options, consumerTag });
+        if (!canRecover()) return null;
+        this.logger.log(
+          `Restored RabbitMQ consumer "${consumerTag}" on queue "${queue}"`,
+        );
+        return consumerTag;
+      } catch (error) {
+        if (canRecover()) {
+          this.logger.error(
+            `Failed to restore RabbitMQ consumer "${consumerTag}" on queue "${queue}"`,
+            error instanceof Error ? error.stack : String(error),
+          );
+        }
+        return null;
+      }
+    };
+
+    ({ consumerTag } = await channel.consume(queue, callback, options));
+    return consumerTag;
+  }
+
   private async setupSubscriberChannel<T>(
     handler: SubscriberHandler<T>,
     msgOptions: MessageHandlerOptions,
     channel: ConfirmChannel,
     originalHandlerName = 'unknown',
   ): Promise<ConsumerTag> {
-    const queue = await this.setupQueue(msgOptions, channel);
-
-    const { consumerTag }: { consumerTag: ConsumerTag } = await channel.consume(
-      queue,
-      this.wrapConsumer(async (msg) => {
+    const consumerTag = await this.consumeWithRecovery(
+      channel,
+      msgOptions,
+      async (msg) => {
         try {
           if (isNull(msg)) {
             throw new NullMessageError();
@@ -662,8 +747,7 @@ export class AmqpConnection {
             await errorHandler(channel, msg, e);
           }
         }
-      }),
-      msgOptions.queueOptions?.consumerOptions,
+      },
     );
 
     this.registerConsumerForQueue({
@@ -703,11 +787,10 @@ export class AmqpConnection {
       batchTimeout = 200;
     }
 
-    const queue = await this.setupQueue(msgOptions, channel);
-
-    const { consumerTag }: { consumerTag: ConsumerTag } = await channel.consume(
-      queue,
-      this.wrapConsumer(async (msg) => {
+    const consumerTag = await this.consumeWithRecovery(
+      channel,
+      msgOptions,
+      async (msg) => {
         if (isNull(msg)) {
           return;
         }
@@ -740,8 +823,7 @@ export class AmqpConnection {
         } else {
           batchTimer.refresh();
         }
-      }),
-      msgOptions.queueOptions?.consumerOptions,
+      },
     );
 
     this.registerConsumerForQueue({
@@ -943,19 +1025,21 @@ export class AmqpConnection {
     const queueName = rpcOptions.queue;
     const handlers = queueName ? this._rpcHandlersByQueue.get(queueName) : null;
 
-    let resolvedQueue: string;
-    if (handlers && handlers.length > 0) {
-      resolvedQueue = await this.setupQueue(handlers[0].rpcOptions, channel);
-      for (let i = 1; i < handlers.length; i++) {
-        await this.setupQueue(handlers[i].rpcOptions, channel);
+    const setupQueue = async () => {
+      if (handlers && handlers.length > 0) {
+        const queue = await this.setupQueue(handlers[0].rpcOptions, channel);
+        for (let i = 1; i < handlers.length; i++) {
+          await this.setupQueue(handlers[i].rpcOptions, channel);
+        }
+        return queue;
       }
-    } else {
-      resolvedQueue = await this.setupQueue(rpcOptions, channel);
-    }
+      return this.setupQueue(rpcOptions, channel);
+    };
 
-    const { consumerTag }: { consumerTag: ConsumerTag } = await channel.consume(
-      resolvedQueue!,
-      this.wrapConsumer(async (msg) => {
+    const consumerTag = await this.consumeWithRecovery(
+      channel,
+      rpcOptions,
+      async (msg) => {
         try {
           if (msg == null) {
             throw new NullMessageError();
@@ -1042,8 +1126,8 @@ export class AmqpConnection {
             await errorHandler(channel, msg, e);
           }
         }
-      }),
-      rpcOptions?.queueOptions?.consumerOptions,
+      },
+      setupQueue,
     );
 
     if (queueName && handlers && handlers.length > 0) {
@@ -1261,6 +1345,7 @@ export class AmqpConnection {
   public async cancelConsumer(consumerTag: ConsumerTag) {
     const consumer = this.getConsumer(consumerTag);
     if (consumer && consumer.channel) {
+      this.manualConsumerOperations.add(consumer);
       this.logger.log(`Canceling consumer with tag: ${consumerTag}`);
       await consumer.channel.cancel(consumerTag);
     }
@@ -1273,6 +1358,12 @@ export class AmqpConnection {
     if (!consumer) {
       return null;
     }
+    const recovery = this.recoveringConsumers.get(consumer);
+    if (recovery) {
+      if (!this.manualConsumerOperations.has(consumer)) return recovery;
+      await recovery;
+    }
+    this.manualConsumerOperations.add(consumer);
     let newConsumerTag: ConsumerTag;
     if (consumer.type === 'rpc') {
       newConsumerTag = await this.setupRpcChannel<T, U>(
@@ -1299,8 +1390,9 @@ export class AmqpConnection {
         }.`,
       );
     }
-    // A new consumerTag was created, remove old
-    this.unregisterConsumerForQueue(consumerTag);
+    if (newConsumerTag !== consumerTag) {
+      this.unregisterConsumerForQueue(consumerTag);
+    }
     return newConsumerTag;
   }
 
@@ -1315,6 +1407,7 @@ export class AmqpConnection {
   }
 
   public async close(): Promise<void> {
+    this.closing = true;
     const managedChannels = Object.values(this._managedChannels);
 
     // First cancel all consumers so they stop getting new messages.
