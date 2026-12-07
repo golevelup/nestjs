@@ -7,6 +7,7 @@ import { INestApplication, LoggerService } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { createMock } from '@golevelup/ts-jest';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import * as amqplib from 'amqplib';
 import { getRabbitMQUri } from './utils';
 
@@ -189,6 +190,36 @@ describe('Rabbit Cancel and Resume', () => {
     await expect(resumed).resolves.toBe(consumerTag);
     await expect(request(overlapQueue, configuredExchange)).resolves.toBe('ok');
     await expect(consumerCount(overlapQueue)).resolves.toBe(1);
+  });
+
+  it('keeps the consumer paused and reports why broker recovery stopped after a manual cancellation', async () => {
+    const queue = `broker-cancel-pause-${randomUUID()}`;
+    const { consumerTag } = await amqpConnection.createRpc(async () => 'ok', {
+      queue,
+      queueOptions,
+    });
+
+    const cancelled = once(amqpConnection.channel, 'cancel');
+    const deletion = operatorChannel.deleteQueue(queue);
+    await cancelled;
+    // Join the pending recovery while it is waiting for the broker.
+    const recovery = amqpConnection.resumeConsumer(consumerTag);
+    await amqpConnection.cancelConsumer(consumerTag);
+    await deletion;
+
+    const restoredTag = await recovery;
+    const { consumerCount } = await operatorChannel.assertQueue(
+      queue,
+      queueOptions,
+    );
+    await operatorChannel.deleteQueue(queue);
+    expect(restoredTag).toBeNull();
+    expect(consumerCount).toBe(0);
+    const stopLog = customLogger.debug?.mock.calls.find(([message]) =>
+      /manual|application/i.test(message),
+    )?.[0];
+    expect(stopLog).toContain(queue);
+    expect(stopLog).toContain(consumerTag);
   });
 
   it('recovers the cancelled consumer when another channel uses the same tag', async () => {
