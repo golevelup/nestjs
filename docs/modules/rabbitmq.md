@@ -66,6 +66,12 @@ With the new behavior in place, unavailability of a RabbitMQ broker still allows
 
 The same principle applies to when a connection is lost. In such cases, the module tries to reconnect and set up everything again once it is reconnected.
 
+### Recovering a consumer cancelled by RabbitMQ
+
+Set `recoverFromBrokerCancellation: true` in the module configuration to attempt one subscription restore on the existing channel after RabbitMQ cancels a handler's consumer. The module may redeclare that queue and restore its bindings. Recovery uses the original consumer tag and applies to RPC, subscribe, and batch handlers whose queues the module can declare.
+
+The option defaults to `false`. A failed attempt is logged with the queue and consumer tag. A broker error during redeclaration can close the channel and interrupt its other subscriptions. Application-initiated cancellation and shutdown take precedence over a pending restore.
+
 ### Module Initialization
 
 Import and add `RabbitMQModule` it to the `imports` array of module for which you would like to discover handlers. It may make sense for your application to do this in a shared module or to re-export it so it can be used across modules more easily. [Refer to the NestJS docs on modules for more information.](https://docs.nestjs.com/modules)
