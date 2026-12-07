@@ -142,11 +142,13 @@ export class AmqpConnection {
   // RabbitMQ requires a tag to be unique only within its channel.
   private readonly _consumers = new Map<
     ConsumerTag,
-    ConsumerHandler<never, unknown>[]
+    Map<ConfirmChannel, ConsumerHandler<never, unknown>>
   >();
 
-  private readonly manualConsumerOperations =
-    new WeakSet<BaseConsumerHandler>();
+  private readonly manualConsumerOperations = new WeakMap<
+    BaseConsumerHandler,
+    'cancel' | 'resume'
+  >();
   private readonly recoveringConsumers = new WeakMap<
     BaseConsumerHandler,
     Promise<ConsumerTag | null>
@@ -624,20 +626,20 @@ export class AmqpConnection {
     const options = msgOptions.queueOptions?.consumerOptions;
     const processMessage = this.wrapConsumer(consumer);
     let registration: ConsumerHandler<T, U>;
-    const canRecover = () =>
-      !this.closing &&
-      !this.manualConsumerOperations.has(registration) &&
-      this._consumers.get(registration.consumerTag)?.includes(registration);
+
     const scheduleRecovery = () => {
-      if (!canRecover() || this.recoveringConsumers.has(registration)) return;
+      if (this.recoveringConsumers.has(registration)) return;
+
       // Other cancel listeners may resume this tag before amqplib returns.
       const attempt = Promise.resolve()
         .then(recover)
         .finally(() => this.recoveringConsumers.delete(registration));
       this.recoveringConsumers.set(registration, attempt);
     };
+
     const callback: Consumer = (msg) => {
       if (msg !== null) return processMessage(msg);
+
       if (registration) {
         scheduleRecovery();
       } else {
@@ -647,36 +649,69 @@ export class AmqpConnection {
     };
 
     const recover = async () => {
-      if (!canRecover()) return null;
+      const applicationStopReason = () => {
+        if (this.closing) return 'the connection is shutting down';
+        const operation = this.manualConsumerOperations.get(registration);
+        if (operation) return `the application called ${operation}Consumer`;
+      };
+
+      const stopReason = () => {
+        const reason = applicationStopReason();
+        if (reason) return reason;
+
+        if (this._consumers.get(consumerTag)?.get(channel) !== registration) {
+          return 'the registration is no longer active on this channel';
+        }
+      };
+
+      const stopped = (reason: string) => {
+        this.logger.debug?.(
+          `Stopped restoring RabbitMQ consumer "${consumerTag}" on queue "${queue}" because ${reason}.`,
+        );
+        return null;
+      };
+
+      const steps = [
+        // Complete cancellation before reusing the original tag.
+        () => channel.cancel(consumerTag),
+        async () => {
+          queue = await setupQueue();
+        },
+        () =>
+          this.setupQueuesWithBindings(
+            channel,
+            this.config.queues.filter(({ name }) => name === queue),
+          ),
+        () => channel.consume(queue, callback, { ...options, consumerTag }),
+      ];
 
       try {
+        const initialStop = stopReason();
+        if (initialStop) return stopped(initialStop);
+
         this.logger.warn(
           `RabbitMQ cancelled consumer "${consumerTag}" on queue "${queue}". Restoring the subscription.`,
         );
-        // Complete the cancellation before reusing the tag, so callers can
-        // still pause this subscription with the tag returned at registration.
-        await channel.cancel(consumerTag);
-        if (!canRecover()) return null;
-        queue = await setupQueue();
-        if (!canRecover()) return null;
-        await this.setupQueuesWithBindings(
-          channel,
-          this.config.queues.filter(({ name }) => name === queue),
-        );
-        if (!canRecover()) return null;
-        await channel.consume(queue, callback, { ...options, consumerTag });
-        if (!canRecover()) return null;
+
+        for (const step of steps) {
+          await step();
+          const reason = stopReason();
+          if (reason) return stopped(reason);
+        }
+
         this.logger.log(
           `Restored RabbitMQ consumer "${consumerTag}" on queue "${queue}"`,
         );
         return consumerTag;
       } catch (error) {
-        if (!this.closing && !this.manualConsumerOperations.has(registration)) {
-          this.logger.error(
-            `Failed to restore RabbitMQ consumer "${consumerTag}" on queue "${queue}"`,
-            error instanceof Error ? error.stack : String(error),
-          );
-        }
+        // A broker error can itself close the channel and remove the registration.
+        const reason = applicationStopReason();
+        if (reason) return stopped(reason);
+
+        this.logger.error(
+          `Failed to restore RabbitMQ consumer "${consumerTag}" on queue "${queue}"`,
+          error instanceof Error ? error.stack : String(error),
+        );
         return null;
       }
     };
@@ -684,6 +719,7 @@ export class AmqpConnection {
     const recoverOnCancel =
       this.config.recoverFromBrokerCancellation &&
       msgOptions.createQueueIfNotExists !== false;
+
     const { consumerTag } = await channel.consume(
       queue,
       recoverOnCancel ? callback : processMessage,
@@ -1281,7 +1317,7 @@ export class AmqpConnection {
     return channel.addSetup((c: ConfirmChannel) => {
       c.once('close', () => {
         for (const registrations of this._consumers.values()) {
-          const consumer = registrations.find((entry) => entry.channel === c);
+          const consumer = registrations.get(c);
           if (consumer) this.unregisterConsumerForQueue(consumer);
         }
       });
@@ -1308,28 +1344,29 @@ export class AmqpConnection {
   }
 
   private registerConsumerForQueue<T, U>(consumer: ConsumerHandler<T, U>) {
-    const registrations = this._consumers.get(consumer.consumerTag) ?? [];
-    this._consumers.set(consumer.consumerTag, [
-      ...registrations.filter((entry) => entry.channel !== consumer.channel),
-      consumer,
-    ]);
+    let registrations = this._consumers.get(consumer.consumerTag);
+    if (!registrations) {
+      registrations = new Map();
+      this._consumers.set(consumer.consumerTag, registrations);
+    }
+
+    // Re-registering an existing channel makes it the latest tag-only match.
+    registrations.delete(consumer.channel);
+    registrations.set(consumer.channel, consumer);
   }
 
   private unregisterConsumerForQueue(consumer: BaseConsumerHandler) {
-    const registrations = this._consumers
-      .get(consumer.consumerTag)
-      ?.filter((entry) => entry !== consumer);
-    if (registrations?.length) {
-      this._consumers.set(consumer.consumerTag, registrations);
-    } else {
-      this._consumers.delete(consumer.consumerTag);
-    }
+    const registrations = this._consumers.get(consumer.consumerTag);
+    if (registrations?.get(consumer.channel) !== consumer) return;
+
+    registrations.delete(consumer.channel);
+    if (!registrations.size) this._consumers.delete(consumer.consumerTag);
   }
 
   private getConsumer(consumerTag: ConsumerTag) {
     const registrations = this._consumers.get(consumerTag);
     // The tag-only public API addresses the most recently registered consumer.
-    return registrations?.[registrations.length - 1];
+    return registrations && Array.from(registrations.values()).pop();
   }
 
   get consumerTags(): string[] {
@@ -1339,7 +1376,7 @@ export class AmqpConnection {
   public async cancelConsumer(consumerTag: ConsumerTag) {
     const consumer = this.getConsumer(consumerTag);
     if (consumer && consumer.channel) {
-      this.manualConsumerOperations.add(consumer);
+      this.manualConsumerOperations.set(consumer, 'cancel');
       this.logger.log(`Canceling consumer with tag: ${consumerTag}`);
       await consumer.channel.cancel(consumerTag);
     }
@@ -1357,7 +1394,7 @@ export class AmqpConnection {
       if (!this.manualConsumerOperations.has(consumer)) return recovery;
       await recovery;
     }
-    this.manualConsumerOperations.add(consumer);
+    this.manualConsumerOperations.set(consumer, 'resume');
     let newConsumerTag: ConsumerTag;
     if (consumer.type === 'rpc') {
       newConsumerTag = await this.setupRpcChannel<T, U>(
@@ -1393,7 +1430,7 @@ export class AmqpConnection {
   private async cancelAllConsumers(): Promise<void> {
     await Promise.allSettled(
       Array.from(this._consumers.values()).flatMap((registrations) =>
-        registrations.map(async ({ channel, consumerTag }) =>
+        Array.from(registrations.values(), async ({ channel, consumerTag }) =>
           channel.cancel(consumerTag),
         ),
       ),
