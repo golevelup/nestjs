@@ -246,6 +246,11 @@ export interface RabbitMQConfig {
   defaultSubscribeErrorBehavior?: MessageHandlerErrorBehavior;
   connectionInitOptions?: ConnectionInitOptions;
   connectionManagerOptions?: AmqpConnectionManagerOptions;
+  /**
+   * Attempt to restore a consumer on its channel after a broker cancellation.
+   * Applies to handler queues the module can declare. Disabled by default.
+   */
+  recoverFromBrokerCancellation?: boolean;
   registerHandlers?: boolean;
   enableDirectReplyTo?: boolean;
   enableControllerDiscovery?: boolean;
