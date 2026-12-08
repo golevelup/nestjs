@@ -1,5 +1,11 @@
 # Change Log
 
+## 9.2.0
+
+### Minor Changes
+
+- Add opt-in recovery for handler consumers cancelled by RabbitMQ. Restore the subscription and its bindings on the original channel and preserve the consumer tag.
+
 ## 9.1.2
 
 ### Patch Changes
