@@ -1,5 +1,17 @@
 # Change Log
 
+## 9.3.0
+
+### Minor Changes
+
+- Allow `RabbitMQModule.forRoot`/`forRootAsync` to be declared as global via a `global` option, instead of having to spread the returned module and set `global: true` manually.
+
+## 9.2.0
+
+### Minor Changes
+
+- Add opt-in recovery for handler consumers cancelled by RabbitMQ. Restore the subscription and its bindings on the original channel and preserve the consumer tag.
+
 ## 9.1.2
 
 ### Patch Changes
