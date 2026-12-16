@@ -456,6 +456,47 @@ describe('Mocks', () => {
         expect(actions[0].type).toBe('create');
         expect(actions[1].type).toBe('delete');
       });
+
+      it('should distribute DeepMocked over union members', () => {
+        // Type-level regression test for #1280. A non-distributed
+        // DeepMockedInternal intersects each mapped member with the full union
+        // (`mappedA & B`, ...). Members share a compatible `type` field here so
+        // those cross-member intersections do not collapse to `never`, making
+        // the missing distribution observable to the type checker.
+        type CrossMemberUnion =
+          | {
+              type: string;
+              payload: { name: string };
+              execute: (x: number) => string;
+            }
+          | {
+              type: string;
+              payload: { id: string };
+              execute: (x: number) => boolean;
+            };
+        type CreateMember = Extract<
+          CrossMemberUnion,
+          { payload: { name: string } }
+        >;
+        type DeleteMember = Extract<
+          CrossMemberUnion,
+          { payload: { id: string } }
+        >;
+        type Equal<X, Y> =
+          (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2
+            ? true
+            : false;
+        type Expect<T extends true> = T;
+
+        const distributes: Expect<
+          Equal<
+            DeepMocked<CrossMemberUnion>,
+            DeepMocked<CreateMember> | DeepMocked<DeleteMember>
+          >
+        > = true;
+
+        expect(distributes).toBe(true);
+      });
     });
   });
 
