@@ -1,5 +1,11 @@
 # Change Log
 
+## 4.0.2
+
+### Patch Changes
+
+- Distribute `DeepMocked`/`DeepMockedInternal` over union types so each union member is deeply mocked individually instead of collapsing the union, avoiding the huge type instantiations that made `tsc` run out of memory when mocking union types.
+
 ## 4.0.1
 
 ### Patch Changes
