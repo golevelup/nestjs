@@ -1,5 +1,11 @@
 # Change Log
 
+## 5.1.2
+
+### Patch Changes
+
+- The Hasura webhook guard now rejects every request when the configured secret is empty or undefined, and compares the header with `crypto.timingSafeEqual`.
+
 ## 5.1.1
 
 ### Patch Changes
