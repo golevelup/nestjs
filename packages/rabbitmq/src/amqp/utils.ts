@@ -81,5 +81,10 @@ const amqplibUriConfigToUrl = ({
   if (frameMax) params.set('frameMax', frameMax.toString());
   if (heartbeat) params.set('heartbeat', heartbeat.toString());
 
-  return `${protocol}://${auth}${hostname}:${port}${vhost ?? ''}${params.size == 0 ? '' : `?${params.toString()}`}`;
+  // amqplib takes the plain vhost name. In a URL it needs a slash before it, and
+  // a `?` or `#` in the name would end the path.
+  const name = (vhost ?? '').replace(/[?#]/g, encodeURIComponent);
+  const path = name && !name.startsWith('/') ? `/${name}` : name;
+
+  return `${protocol}://${auth}${hostname}:${port}${path}${params.size == 0 ? '' : `?${params.toString()}`}`;
 };
