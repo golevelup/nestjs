@@ -138,6 +138,21 @@ describe(converUriConfigObjectsToUris.name, () => {
     ).toEqual(['amqp://rabbitmq_user:rabbitmq_password@localhost:3']);
   });
 
+  it.each([
+    ['my-vhost', 'amqp://localhost:5672/my-vhost'],
+    ['/my-vhost', 'amqp://localhost:5672/my-vhost'],
+    ['a?b#c', 'amqp://localhost:5672/a%3Fb%23c'],
+    ['a%2Fb', 'amqp://localhost:5672/a%2Fb'],
+    ['/', 'amqp://localhost:5672/'],
+    ['', 'amqp://localhost:5672'],
+    [undefined, 'amqp://localhost:5672'],
+  ])('should build a valid uri for vhost %j', (vhost, expected) => {
+    const uris = converUriConfigObjectsToUris({ hostname: 'localhost', vhost });
+
+    expect(uris).toEqual([expected]);
+    expect(() => validateRabbitMqUris(uris)).not.toThrow();
+  });
+
   it("should throw when hostname doesn't exist in uri objecct", () => {
     expect(() =>
       converUriConfigObjectsToUris({
