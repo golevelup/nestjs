@@ -1,6 +1,35 @@
 import { Options } from 'amqplib';
 import { RabbitMQUriConfig } from '../rabbitmq.interfaces';
 
+/**
+ * Topic exchange rules: `*` matches exactly one word, `#` matches zero or more words
+ */
+function matchesWords(words: string[], pattern: string[]): boolean {
+  let word = 0;
+  let position = 0;
+  let lastHash = -1;
+  let lastHashWord = 0;
+
+  while (word < words.length) {
+    if (pattern[position] === '#') {
+      lastHash = position++;
+      lastHashWord = word;
+    } else if (pattern[position] === '*' || pattern[position] === words[word]) {
+      position++;
+      word++;
+    } else if (lastHash !== -1) {
+      // let the last `#` take one more word and try again
+      position = lastHash + 1;
+      word = ++lastHashWord;
+    } else {
+      return false;
+    }
+  }
+
+  while (pattern[position] === '#') position++;
+  return position === pattern.length;
+}
+
 export function matchesRoutingKey(
   routingKey: string,
   pattern: string[] | string | undefined,
@@ -11,21 +40,11 @@ export function matchesRoutingKey(
     return false;
 
   const patterns = Array.isArray(pattern) ? pattern : [pattern];
+  // an empty routing key has no words
+  const words = routingKey === '' ? [] : routingKey.split('.');
   for (const p of patterns) {
     if (routingKey === p) return true;
-    const splitKey = routingKey.split('.');
-    const splitPattern = p.split('.');
-    let starFailed = false;
-    for (let i = 0; i < splitPattern.length; i++) {
-      if (splitPattern[i] === '#') return true;
-
-      if (splitPattern[i] !== '*' && splitPattern[i] !== splitKey[i]) {
-        starFailed = true;
-        break;
-      }
-    }
-
-    if (!starFailed && splitKey.length === splitPattern.length) return true;
+    if (matchesWords(words, p.split('.'))) return true;
   }
 
   return false;
