@@ -53,6 +53,38 @@ describe(matchesRoutingKey.name, () => {
       [userCreated, 'event.created'],
       false,
     ],
+    ['should return true when hash matches zero words', 'user', 'user.#', true],
+    ['should return false when star gets an empty routing key', '', '*', false],
+    [
+      'should return true when several hashes match',
+      'eu.user.created.new',
+      '#.user.#.new',
+      true,
+    ],
+    [
+      'should return true when words after a leading hash match',
+      'user.updated.failed',
+      '#.failed',
+      true,
+    ],
+    [
+      'should return false when words after a leading hash do not match',
+      userCreated,
+      '#.failed',
+      false,
+    ],
+    [
+      'should return true when words around a hash match',
+      'user.created.eu.new',
+      'user.#.new',
+      true,
+    ],
+    [
+      'should return false when words after a middle hash do not match',
+      'user.created.eu.old',
+      'user.#.new',
+      false,
+    ],
     [
       'should return false when pattern is undefined',
       userCreated,
