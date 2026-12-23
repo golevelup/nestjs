@@ -66,15 +66,15 @@ const amqplibUriConfigToUrl = ({
   heartbeat,
   vhost,
   protocol = 'amqp',
-  port = 5672,
+  port = protocol === 'amqps' ? 5671 : 5672,
 }: Options.Connect): string => {
   if (!hostname) {
     throw new Error("Configuration object must contain a 'hostname' key.");
   }
 
   const auth =
-    username && password
-      ? `${encodeURIComponent(username)}:${encodeURIComponent(password)}@`
+    username || password
+      ? `${encodeURIComponent(username ?? '')}:${encodeURIComponent(password ?? '')}@`
       : '';
 
   const params = new URLSearchParams();
