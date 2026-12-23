@@ -123,6 +123,23 @@ describe(converUriConfigObjectsToUris.name, () => {
     ]);
   });
 
+  it.each([
+    [{ protocol: 'amqps' }, 'amqps://localhost:5671'],
+    [{ protocol: 'amqps', port: 5673 }, 'amqps://localhost:5673'],
+    [{ protocol: 'amqp' }, 'amqp://localhost:5672'],
+    [{}, 'amqp://localhost:5672'],
+    [{ username: 'user' }, 'amqp://user:@localhost:5672'],
+    [{ password: 'token' }, 'amqp://:token@localhost:5672'],
+  ])('should connect like amqplib does for %j', (options, expected) => {
+    const uris = converUriConfigObjectsToUris({
+      hostname: 'localhost',
+      ...options,
+    });
+
+    expect(uris).toEqual([expected]);
+    expect(() => validateRabbitMqUris(uris)).not.toThrow();
+  });
+
   it('should return array when single value provided', () => {
     expect(
       converUriConfigObjectsToUris('amqp://rabbitmq:rabbitmq@localhost:hello'),
